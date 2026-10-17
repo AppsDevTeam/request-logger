@@ -11,6 +11,9 @@ use ADT\RequestLogger\Tests\Fixtures\TestSecurityUser;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception as DbalException;
 use Nette\Application\Responses\TextResponse;
+use Nette\Http\Request;
+use Nette\Http\Response;
+use Nette\Http\UrlScript;
 use PHPUnit\Framework\TestCase;
 use ReflectionClassConstant;
 use ReflectionMethod;
@@ -139,6 +142,52 @@ final class RequestLoggerTest extends TestCase
 
 			self::assertTrue($failed, 'writing the body should have failed');
 			self::assertSame(0, (int) $connection->fetchOne('SELECT COUNT(*) FROM request_log'), 'the header must have been rolled back');
+		} finally {
+			@unlink($file);
+		}
+	}
+
+	public function testCardNumberInResponseIsMaskedWithoutAlert(): void
+	{
+		// The alert means "broken integration upstream" and belongs to data someone else sent.
+		// The response is our own output - random digits with a valid Luhn in it (EANs,
+		// coordinates in an SVG) used to send a false alarm on every sync.
+		$file = tempnam(sys_get_temp_dir(), 'requestlog') . '.sqlite';
+		$dbParams = ['driver' => 'pdo_sqlite', 'path' => $file];
+
+		try {
+			$connection = DriverManager::getConnection($dbParams);
+			$connection->executeStatement('CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at, method, url, ip, code, response_time, identity_id, api_key_id)');
+			$connection->executeStatement('CREATE TABLE request_log_body (id INTEGER PRIMARY KEY AUTOINCREMENT, request_log_id, created_at, headers, params, post_data, raw_data_json, raw_data_text, response_json, response_text)');
+
+			$alerts = [];
+			$sanitizer = new SensitiveDataSanitizer()
+				->onCardNumberDetected(function (string $scheme, int $length, string $path) use (&$alerts): void {
+					$alerts[] = $path;
+				});
+
+			$presenter = new TestPresenter();
+			$presenter->injectPrimary(
+				new Request(
+					new UrlScript('https://example.com/v1/items'),
+					method: 'POST',
+					rawBodyCallback: fn() => '{"note":"4111111111111111"}',
+				),
+				new Response(),
+			);
+
+			RequestLogger::$apiKeyId = 7;
+			RequestLogger::$logResponse = true;
+			new RequestLogger($dbParams, new TestSecurityUser(isLoggedIn: false), $sanitizer)
+				->logRequest($presenter, new TextResponse('{"ean":"30569309025904"}'));
+
+			self::assertFileDoesNotExist($this->logDir . '/critical.log');
+			self::assertSame(['note'], $alerts, 'only the request raises the alert');
+			self::assertSame(
+				['{"note":"************1111"}', '{"ean":"**********5904"}'],
+				array_values($connection->fetchAssociative('SELECT raw_data_json, response_json FROM request_log_body')),
+				'both are masked',
+			);
 		} finally {
 			@unlink($file);
 		}

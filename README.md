@@ -17,6 +17,8 @@ URL, status code, IP, response time) is kept for a long time, while the bulky bo
 
 - Sensitive data (passwords, tokens, card numbers) is stripped by
   [adt/log-sanitizer](https://github.com/AppsDevTeam/log-sanitizer) before anything is written.
+  The response is our own output, so it is masked without the card number alert
+  (`withoutCardNumberAlert()`) - the alert is meant for data that someone else sent.
 - The header and the body are written in **a single transaction** — a concurrent
   log move/purge never catches an orphaned header without its body.
 - Timestamps are always UTC with microseconds (`DATETIME(6)` in both tables), for correlation with the audit log

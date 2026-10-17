@@ -113,6 +113,13 @@ final class RequestLogger
 		// x-api-key, cookie...) and sanitizes the rest as values
 		$headers = $this->sanitizer->sanitizeHeaders($presenter->getHttpRequest()->getHeaders());
 
+		// The response is our own output, so it is masked but does not raise the alert: a card
+		// number could only get into it by coming in through some input first, and inputs are
+		// checked. Otherwise random digits with a valid Luhn (EANs, coordinates in an SVG) of
+		// our own data send a false alarm. Created only now, so it takes over all secrets
+		// registered via hideValue() during the request.
+		$responseSanitizer = $this->sanitizer->withoutCardNumberAlert();
+
 		$connection = DriverManager::getConnection($this->dbParams);
 
 		// Thanks to `+`, system columns always take precedence – extra data (see addValue())
@@ -143,8 +150,8 @@ final class RequestLogger
 				'post_data' => $_POST ? Json::encode($this->sanitizer->sanitize($_POST)) : null,
 				'raw_data_json' => $raw_data_json ? Json::encode($this->sanitizer->sanitize($raw_data_json)) : null,
 				'raw_data_text' => $raw_data_text === null ? null : $this->sanitizer->sanitize($raw_data_text),
-				'response_json' => $response_json ? Json::encode($this->sanitizer->sanitize($response_json)) : null,
-				'response_text' => $response_text === null ? null : $this->sanitizer->sanitize($response_text),
+				'response_json' => $response_json ? Json::encode($responseSanitizer->sanitize($response_json)) : null,
+				'response_text' => $response_text === null ? null : $responseSanitizer->sanitize($response_text),
 			],
 		);
 	}
