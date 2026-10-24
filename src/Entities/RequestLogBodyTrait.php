@@ -7,6 +7,12 @@ namespace ADT\RequestLogger\Entities;
 use Doctrine\ORM\Mapping as ORM;
 use Doctrine\ORM\Mapping\Column;
 
+/**
+ * The index on createdAt keeps retention purging from scanning the whole table. Doctrine reads
+ * #[Index] only from the entity class; TraitIndexListener from adt/doctrine-components adds it
+ * to the entity (see README).
+ */
+#[ORM\Index(fields: ['createdAt'])]
 trait RequestLogBodyTrait
 {
 	#[ORM\OneToOne(targetEntity: 'RequestLog')]
@@ -22,12 +28,6 @@ trait RequestLogBodyTrait
 	 * Always written in UTC, same as the parent's created_at - see RequestLogger. Same
 	 * precision too (microseconds): the logger writes one instant into both, and a plain
 	 * DATETIME used to round the body's copy to whole seconds.
-	 *
-	 * WARNING: Doctrine reads #[Index] only from the entity and IGNORES it on a trait. The
-	 * project entity must therefore declare the index itself, otherwise retention purging
-	 * will scan the whole table:
-	 *
-	 *   #[ORM\Index(fields: ['createdAt'])]
 	 */
 	#[Column(columnDefinition: 'DATETIME(6) NOT NULL')]
 	protected \DateTimeImmutable $createdAt;

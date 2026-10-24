@@ -99,7 +99,6 @@ by the project:
 
 ```php
 #[ORM\Entity]
-#[ORM\Index(fields: ['createdAt'])]
 class RequestLog implements \ADT\RequestLogger\Entities\RequestLog
 {
 	use Identifier;
@@ -107,7 +106,6 @@ class RequestLog implements \ADT\RequestLogger\Entities\RequestLog
 }
 
 #[ORM\Entity]
-#[ORM\Index(fields: ['createdAt'])]
 class RequestLogBody implements \ADT\RequestLogger\Entities\RequestLogBody
 {
 	use Identifier;
@@ -115,10 +113,25 @@ class RequestLogBody implements \ADT\RequestLogger\Entities\RequestLogBody
 }
 ```
 
-**WARNING:** Doctrine reads `#[Index]` only from the entity and ignores it on
-traits — the project must declare the indexes itself. `createdAt` is mandatory,
-otherwise retention purging will scan the whole table; add `correlationId` and
-`identifier` wherever they are searched.
+### Indexes
+
+The traits declare their indexes: `RequestLogTrait` on `createdAt`, `identityId`, `apiKeyId`,
+`ip`, `correlationId` and `identifier`, `RequestLogBodyTrait` on `createdAt` (without it,
+retention purging scans the whole table). Indexes on project-specific columns belong to the
+entity.
+
+Doctrine itself reads `#[Index]` only from the entity class and ignores it on traits. The
+indexes are added by `TraitIndexListener` from `adt/doctrine-components`, which the project
+registers via its extension:
+
+```neon
+extensions:
+	doctrineComponents: ADT\DoctrineComponents\DI\DoctrineComponentsExtension
+```
+
+`adt/fancyadmin` registers the listener itself when the extension is missing. Without the
+listener, the entity has to declare the indexes itself, otherwise the next schema diff drops
+them.
 
 ## Tests
 

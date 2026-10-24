@@ -8,6 +8,17 @@ use DateTimeImmutable;
 use Doctrine\ORM\Mapping as ORM;
 use Doctrine\ORM\Mapping\Column;
 
+/**
+ * Indexes cover the columns the log is purged and searched by. Doctrine reads #[Index] only
+ * from the entity class; TraitIndexListener from adt/doctrine-components adds these to the
+ * entity (see README). An index the entity declares on the same columns takes precedence.
+ */
+#[ORM\Index(fields: ['createdAt'])]
+#[ORM\Index(fields: ['identityId'])]
+#[ORM\Index(fields: ['apiKeyId'])]
+#[ORM\Index(fields: ['ip'])]
+#[ORM\Index(fields: ['correlationId'])]
+#[ORM\Index(fields: ['identifier'])]
 trait RequestLogTrait
 {
 	/**
@@ -59,9 +70,6 @@ trait RequestLogTrait
 	 * Untyped on purpose: request_log is generic and does not know in advance what
 	 * kinds of operations it will carry. Filled via RequestLogger::addValue('correlation_id', ...)
 	 * only where the request carries an operation; otherwise it stays NULL.
-	 *
-	 * WARNING: the index must be declared by the consuming entity - Doctrine ignores
-	 * #[Index] attributes on traits.
 	 */
 	#[ORM\Column(nullable: true)]
 	protected ?string $correlationId = null;
@@ -74,9 +82,6 @@ trait RequestLogTrait
 	 * URL and status code.
 	 *
 	 * Filled via RequestLogger::addValue('identifier', ...).
-	 *
-	 * WARNING: the index must be declared by the consuming entity - Doctrine ignores
-	 * #[Index] attributes on traits.
 	 */
 	#[ORM\Column(nullable: true)]
 	protected ?string $identifier = null;

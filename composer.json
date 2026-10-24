@@ -12,7 +12,7 @@
 	],
 	"require": {
 		"php": ">=8.4",
-		"adt/doctrine-components": "^3.0",
+		"adt/doctrine-components": "^3.7.1",
 		"adt/log-sanitizer": "^1.2",
 		"doctrine/dbal": "^4.0",
 		"doctrine/orm": "^3.0",
