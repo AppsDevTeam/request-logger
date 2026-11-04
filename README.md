@@ -20,7 +20,9 @@ URL, status code, IP, response time) is kept for a long time, while the bulky bo
   The response is our own output, so it is masked without the card number alert
   (`withoutCardNumberAlert()`) - the alert is meant for data that someone else sent.
 - The header and the body are written in **a single transaction** — a concurrent
-  log move/purge never catches an orphaned header without its body.
+  log move/purge never catches an orphaned header without its body. A deadlock or a lock
+  wait timeout (MySQL rolls back the logger's transaction, as the smaller one) is retried
+  up to three times.
 - Timestamps are always UTC with microseconds (`DATETIME(6)` in both tables), for correlation with the audit log
   and to stay unambiguous across the DST switch.
 - Writes go through **a dedicated database connection** (outside the Doctrine

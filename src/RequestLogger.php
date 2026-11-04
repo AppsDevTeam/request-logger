@@ -10,6 +10,7 @@ use DateTimeZone;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception;
+use Doctrine\DBAL\Exception\RetryableException;
 use Nette\Application\Response;
 use Nette\Application\Responses\FileResponse;
 use Nette\Application\UI\Presenter;
@@ -28,6 +29,9 @@ final class RequestLogger
 	 * only breaks here.
 	 */
 	private const int MAX_JSON_COLUMN_DEPTH = 100;
+
+	/** How many times the log is written before a deadlock or a lock wait timeout is given up on. */
+	private const int WRITE_ATTEMPTS = 3;
 
 	public static bool $logResponse = false;
 	public static ?int $apiKeyId = null;
@@ -170,11 +174,36 @@ final class RequestLogger
 	 * and nothing is left of the request, neither the header nor the body. Within
 	 * a transaction the parent does not exist for the move until the body is written too.
 	 *
+	 * A deadlock or a lock wait timeout is retried. The log tables are written concurrently
+	 * by every request and emptied by the log move, and MySQL resolves a deadlock by rolling
+	 * back the smaller transaction - which is always this one, two rows against a batch.
+	 * The whole transaction is repeated: the database has already rolled back both inserts.
+	 *
 	 * @param array<string, mixed> $requestLog
 	 * @param array<string, mixed> $requestLogBody
 	 * @throws Exception
 	 */
 	private function writeLog(Connection $connection, array $requestLog, array $requestLogBody): void
+	{
+		for ($attempt = 1; ; $attempt++) {
+			try {
+				$this->writeLogOnce($connection, $requestLog, $requestLogBody);
+
+				return;
+			} catch (RetryableException $e) {
+				if ($attempt >= self::WRITE_ATTEMPTS) {
+					throw $e;
+				}
+			}
+		}
+	}
+
+	/**
+	 * @param array<string, mixed> $requestLog
+	 * @param array<string, mixed> $requestLogBody
+	 * @throws Exception
+	 */
+	private function writeLogOnce(Connection $connection, array $requestLog, array $requestLogBody): void
 	{
 		$connection->beginTransaction();
 		try {

@@ -6,10 +6,12 @@ namespace ADT\RequestLogger\Tests;
 
 use ADT\LogSanitizer\SensitiveDataSanitizer;
 use ADT\RequestLogger\RequestLogger;
+use ADT\RequestLogger\Tests\Fixtures\DeadlockingConnection;
 use ADT\RequestLogger\Tests\Fixtures\TestPresenter;
 use ADT\RequestLogger\Tests\Fixtures\TestSecurityUser;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception as DbalException;
+use Doctrine\DBAL\Exception\DeadlockException;
 use Nette\Application\Responses\TextResponse;
 use Nette\Http\Request;
 use Nette\Http\Response;
@@ -147,6 +149,47 @@ final class RequestLoggerTest extends TestCase
 		}
 	}
 
+	public function testWriteIsRetriedAfterDeadlock(): void
+	{
+		// The log move deletes from the same tables. MySQL resolves a deadlock by rolling back
+		// the smaller transaction - always the logger's - and the request used to be lost:
+		//   SQLSTATE[40001]: Serialization failure: 1213 Deadlock found
+		$file = tempnam(sys_get_temp_dir(), 'requestlog') . '.sqlite';
+
+		try {
+			$connection = self::createLogTables($file, deadlocks: 2);
+
+			self::writeLog($connection);
+
+			self::assertSame(3, $connection->bodyAttempts);
+			self::assertSame(1, (int) $connection->fetchOne('SELECT COUNT(*) FROM request_log'), 'the rolled back attempts leave nothing behind');
+			self::assertSame(1, (int) $connection->fetchOne('SELECT COUNT(*) FROM request_log_body'));
+		} finally {
+			@unlink($file);
+		}
+	}
+
+	public function testRepeatedDeadlockIsGivenUp(): void
+	{
+		// Retried only a few times - a request must not hang on its own log.
+		$file = tempnam(sys_get_temp_dir(), 'requestlog') . '.sqlite';
+
+		try {
+			$connection = self::createLogTables($file, deadlocks: PHP_INT_MAX);
+
+			try {
+				self::writeLog($connection);
+				self::fail('Expected a deadlock.');
+			} catch (DeadlockException) {
+			}
+
+			self::assertSame(3, $connection->bodyAttempts);
+			self::assertSame(0, (int) $connection->fetchOne('SELECT COUNT(*) FROM request_log'));
+		} finally {
+			@unlink($file);
+		}
+	}
+
 	public function testCardNumberInResponseIsMaskedWithoutAlert(): void
 	{
 		// The alert means "broken integration upstream" and belongs to data someone else sent.
@@ -191,6 +234,23 @@ final class RequestLoggerTest extends TestCase
 		} finally {
 			@unlink($file);
 		}
+	}
+
+	private static function createLogTables(string $file, int $deadlocks): DeadlockingConnection
+	{
+		/** @var DeadlockingConnection $connection */
+		$connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'path' => $file, 'wrapperClass' => DeadlockingConnection::class, 'deadlocks' => $deadlocks]);
+		$connection->executeStatement('CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT)');
+		$connection->executeStatement('CREATE TABLE request_log_body (id INTEGER PRIMARY KEY AUTOINCREMENT, request_log_id, headers)');
+
+		return $connection;
+	}
+
+	private static function writeLog(DeadlockingConnection $connection): void
+	{
+		$logger = new RequestLogger([], new TestSecurityUser(isLoggedIn: true), new SensitiveDataSanitizer());
+		new ReflectionMethod(RequestLogger::class, 'writeLog')
+			->invoke($logger, $connection, ['created_at' => '2026-11-04 17:49:23'], ['headers' => null]);
 	}
 
 	private static function extraLogData(): array

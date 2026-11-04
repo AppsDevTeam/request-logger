@@ -27,7 +27,7 @@ Tests need no database - they use SQLite (`pdo_sqlite`) where a connection is re
 ## Things that are easy to break
 
 - **Static state.** `RequestLogger::$logResponse`, `$apiKeyId` and `$extraLogData` are static, and PHPUnit runs all tests in one process. `RequestLoggerTest` resets them (and `Tracy\Debugger::$logDirectory`) in `setUp()`/`tearDown()`; any new test touching the logger must rely on that.
-- **Single transaction.** `writeLog()` inserts the header and the body in one transaction, so a concurrent log move (`fancyadmin:move-logs`) never sees a header without its body. Do not split it.
+- **Single transaction.** `writeLog()` inserts the header and the body in one transaction, so a concurrent log move (`fancyadmin:move-logs`) never sees a header without its body. Do not split it. A `RetryableException` (deadlock, lock wait timeout) repeats the whole transaction, up to `WRITE_ATTEMPTS` times.
 - **Logging never throws.** `logRequest()` catches everything and logs it via Tracy as CRITICAL; a logging failure must not break the request.
 - **Own connection.** The logger opens its own DBAL connection from `$dbParams` (outside the Doctrine EntityManager) so an application rollback does not discard the log.
 - **JSON depth.** `MAX_JSON_COLUMN_DEPTH = 100` matches MySQL's `json` column limit; deeper bodies are stored in the `*_text` columns instead.
