@@ -84,7 +84,14 @@ final class RequestLogger
 		// is stored as text. Such a request used to break the whole insert into
 		// `request_log_body`, losing both the body and the response - sending one was enough
 		// to stay out of the log. Text is harder to query, but it is still the full content.
-		if (json_validate($presenter->getHttpRequest()->getRawBody(), self::MAX_JSON_COLUMN_DEPTH)) {
+		//
+		// A form body (sign-in, password change) is not stored raw: PHP has already parsed it into
+		// $_POST, which is stored sanitized in `post_data`. The sanitizer masks values by their keys,
+		// and a urlencoded string has none for it - `password=...` used to end up readable here.
+		if (self::isFormBody($presenter->getHttpRequest()->getHeader('Content-Type'))) {
+			$raw_data_text = null;
+			$raw_data_json = null;
+		} elseif (json_validate($presenter->getHttpRequest()->getRawBody(), self::MAX_JSON_COLUMN_DEPTH)) {
 			$raw_data_text = null;
 			$raw_data_json = Json::decode($presenter->getHttpRequest()->getRawBody(), forceArrays: true);
 		} else {
@@ -215,6 +222,13 @@ final class RequestLogger
 
 			throw $e;
 		}
+	}
+
+	private static function isFormBody(?string $contentType): bool
+	{
+		$mediaType = strtolower(trim(explode(';', (string) $contentType)[0]));
+
+		return $mediaType === 'application/x-www-form-urlencoded' || $mediaType === 'multipart/form-data';
 	}
 
 }

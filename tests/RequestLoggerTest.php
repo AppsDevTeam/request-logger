@@ -236,6 +236,52 @@ final class RequestLoggerTest extends TestCase
 		}
 	}
 
+	public function testFormBodyIsNotStoredRaw(): void
+	{
+		// The sanitizer masks values by their keys and a urlencoded string has none for it,
+		// so the password of a sign-in form used to be stored readable in raw_data_text.
+		// The same data is in $_POST, stored sanitized in post_data.
+		$file = tempnam(sys_get_temp_dir(), 'requestlog') . '.sqlite';
+		$dbParams = ['driver' => 'pdo_sqlite', 'path' => $file];
+		$post = $_POST;
+
+		try {
+			$connection = DriverManager::getConnection($dbParams);
+			$connection->executeStatement('CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at, method, url, ip, code, response_time, identity_id, api_key_id)');
+			$connection->executeStatement('CREATE TABLE request_log_body (id INTEGER PRIMARY KEY AUTOINCREMENT, request_log_id, created_at, headers, params, post_data, raw_data_json, raw_data_text, response_json, response_text)');
+
+			foreach (['application/x-www-form-urlencoded; charset=UTF-8', 'multipart/form-data; boundary=x'] as $contentType) {
+				$_POST = ['email' => 'user@example.com', 'password' => 'secret-password'];
+				$presenter = new TestPresenter();
+				$presenter->injectPrimary(
+					new Request(
+						new UrlScript('https://example.com/sign/in'),
+						method: 'POST',
+						headers: ['content-type' => $contentType],
+						rawBodyCallback: fn() => 'email=user%40example.com&password=secret-password',
+					),
+					new Response(),
+				);
+
+				RequestLogger::$apiKeyId = 7;
+				new RequestLogger($dbParams, new TestSecurityUser(isLoggedIn: false), new SensitiveDataSanitizer())
+					->logRequest($presenter, new TextResponse(''));
+			}
+
+			$rows = $connection->fetchAllAssociative('SELECT post_data, raw_data_json, raw_data_text FROM request_log_body');
+			self::assertCount(2, $rows);
+			foreach ($rows as $row) {
+				self::assertNull($row['raw_data_text']);
+				self::assertNull($row['raw_data_json']);
+				self::assertStringContainsString('user@example.com', $row['post_data']);
+				self::assertStringNotContainsString('secret-password', $row['post_data']);
+			}
+		} finally {
+			$_POST = $post;
+			@unlink($file);
+		}
+	}
+
 	private static function createLogTables(string $file, int $deadlocks): DeadlockingConnection
 	{
 		/** @var DeadlockingConnection $connection */
