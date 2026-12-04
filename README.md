@@ -94,6 +94,34 @@ RequestLogger::addValue('device_id', $deviceId);
 System columns (`created_at`, `method`, `url`, `ip`, `code`, `response_time`,
 `identity_id`, `api_key_id`) cannot be overridden.
 
+## Purging old records
+
+`request-logger:purge` deletes records older than their retention. The body
+(`request_log_body`) has its own, shorter retention - it is the bulky and the sensitive part;
+the header (`request_log`) is kept longer and takes the rest of its body with it.
+
+Register the command with the same connection parameters as the logger (Symfony Console
+via e.g. contributte/console picks it up) and run it from cron, e.g. once a day:
+
+```neon
+services:
+	- ADT\RequestLogger\Console\PurgeCommand(%database%, retention: '6 months', bodyRetention: '1 month')
+```
+
+```
+bin/console request-logger:purge             # delete
+bin/console request-logger:purge --dry-run   # only count what would be deleted
+bin/console request-logger:purge --batch-size=5000
+```
+
+It deletes over DBAL in batches with a short pause, so one big `DELETE` does not hold locks
+for long. The body retention must not be longer than the header retention.
+
+Do not use it in projects that move the logs to separate storage with
+[adt/log-mover](https://github.com/AppsDevTeam/log-mover) - there the target storage holds
+the retention, and deleting in the source by age could lose records that have not been moved
+yet.
+
 ## Entities
 
 The package provides interfaces and traits; the entities themselves are declared
