@@ -126,7 +126,8 @@ yet.
 
 When an account is deleted, its request log has to go too - the bodies carry the payloads and
 responses with personal data, the headers the identity, IP and URLs. `RequestLogEraser` deletes
-everything the logger linked to the identity (`request_log.identity_id`):
+everything the logger linked to the identity (`request_log.identity_id`), in batches of 1000
+requests, each in its own transaction, with a short pause in between:
 
 ```neon
 services:

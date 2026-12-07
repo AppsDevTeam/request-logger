@@ -8,6 +8,7 @@ use ADT\RequestLogger\Console\DeleteIdentityCommand;
 use ADT\RequestLogger\RequestLogEraser;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
+use Doctrine\DBAL\Exception as DbalException;
 use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Command\Command;
@@ -71,9 +72,29 @@ final class RequestLogEraserTest extends TestCase
 			}
 		});
 
-		self::assertSame(RequestLogEraser::BATCH_SIZE + 1, new RequestLogEraser($this->dbParams())->deleteByIdentity(15));
+		self::assertSame(RequestLogEraser::BATCH_SIZE + 1, new RequestLogEraser($this->dbParams())->setSleepMs(0)->deleteByIdentity(15));
 		self::assertSame([], $this->ids('request_log'));
 		self::assertSame([], $this->ids('request_log_body'));
+	}
+
+	public function testFailedBatchKeepsItsBodies(): void
+	{
+		// a header delete failing after the bodies were deleted must not leave headers without
+		// their bodies - the whole batch rolls back
+		$this->insertRequest(1, identityId: 15);
+		$this->insertRequest(2, identityId: 15);
+		$this->connection->executeStatement(
+			"CREATE TRIGGER fail_header_delete BEFORE DELETE ON request_log WHEN OLD.id = 2 BEGIN SELECT RAISE(ABORT, 'locked'); END",
+		);
+
+		try {
+			new RequestLogEraser($this->dbParams())->deleteByIdentity(15);
+			self::fail('The failing delete should have thrown.');
+		} catch (DbalException) {
+		}
+
+		self::assertSame([1, 2], $this->ids('request_log'));
+		self::assertSame([1, 2], $this->ids('request_log_body', 'request_log_id'));
 	}
 
 	public function testUnknownIdentityDeletesNothing(): void
