@@ -122,6 +122,52 @@ Do not use it in projects that move the logs to separate storage with
 the retention, and deleting in the source by age could lose records that have not been moved
 yet.
 
+## Erasing an identity's log
+
+When an account is deleted, its request log has to go too - the bodies carry the payloads and
+responses with personal data, the headers the identity, IP and URLs. `RequestLogEraser` deletes
+everything the logger linked to the identity (`request_log.identity_id`):
+
+```neon
+services:
+	- ADT\RequestLogger\RequestLogEraser(%database%)
+```
+
+```php
+// in the account deletion, after the identity is anonymized
+$this->requestLogEraser->deleteByIdentity($identity->getId());
+
+// or keep the headers (time, method, URL, code, IP) for security investigation
+// and delete only the bodies; the headers then go with the regular retention
+$this->requestLogEraser->deleteBodiesByIdentity($identity->getId());
+```
+
+Which of the two is a decision for the project (what its privacy policy promises and whether
+it keeps security logs under legitimate interest). The same from the command line, for an
+erasure request handled by hand:
+
+```neon
+services:
+	- ADT\RequestLogger\Console\DeleteIdentityCommand
+```
+
+```
+bin/console request-logger:delete-identity 15 --dry-run      # only count
+bin/console request-logger:delete-identity 15                # requests and their bodies
+bin/console request-logger:delete-identity 15 --bodies-only  # bodies only
+```
+
+What it does not reach:
+
+- **requests made before the login** (sign-in, sign-up, contact checks) - they carry no
+  `identity_id`. They go with the retention; personal data in them is best not stored at all
+  (personal data masking in adt/log-sanitizer).
+- **the request that deletes the account** - it is logged at its end, after the erasure (with
+  the identity, if the user is still logged in by then). It is the record that the erasure
+  happened.
+- **logs moved elsewhere** with [adt/log-mover](https://github.com/AppsDevTeam/log-mover) - the
+  target storage has to be erased separately.
+
 ## Entities
 
 The package provides interfaces and traits; the entities themselves are declared
