@@ -9,6 +9,7 @@ use ADT\RequestLogger\RequestLogger;
 use ADT\RequestLogger\Tests\Fixtures\DeadlockingConnection;
 use ADT\RequestLogger\Tests\Fixtures\TestPresenter;
 use ADT\RequestLogger\Tests\Fixtures\TestSecurityUser;
+use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Exception\DeadlockException;
@@ -33,6 +34,9 @@ final class RequestLoggerTest extends TestCase
 	private ?string $originalLogDirectory;
 	private string $logDir;
 
+	/** @var list<string> */
+	private array $tempFiles = [];
+
 	protected function setUp(): void
 	{
 		// All tests run in a single process - the logger's static state must be reset,
@@ -50,6 +54,7 @@ final class RequestLoggerTest extends TestCase
 		self::resetRequestLogger();
 
 		Debugger::$logDirectory = $this->originalLogDirectory;
+		array_map(unlink(...), array_filter($this->tempFiles, file_exists(...)));
 		array_map(unlink(...), glob($this->logDir . '/*') ?: []);
 		@rmdir($this->logDir);
 	}
@@ -282,6 +287,120 @@ final class RequestLoggerTest extends TestCase
 		}
 	}
 
+	public function testFailedAuthenticationIsNotLoggedByDefault(): void
+	{
+		// Off by default: logging anonymous attempts is a decision of the project (volume, retention).
+		RequestLogger::authenticationFailed('invalid_api_key');
+
+		self::createLogger(isLoggedIn: false)->logRequest(new TestPresenter(), new TextResponse('ok'));
+
+		self::assertFileDoesNotExist($this->logDir . '/critical.log');
+	}
+
+	public function testMarkedFailedAuthenticationIsLoggedWithoutPayloadOrCredential(): void
+	{
+		// An invalid API key used to end the request before $apiKeyId was set, so the attempt
+		// left no trace at all. The credential must not get into the log, and neither may the
+		// payload - anyone can send any number of attempts, of any size.
+		$post = $_POST;
+
+		try {
+			$_POST = ['email' => 'user@example.com'];
+			$connection = $this->logFailedAttempt(
+				code: 400,
+				headers: ['x-api-key' => 'mobile-app s3cr3t-k3y-value', 'user-agent' => 'curl/8.0'],
+				query: ['lang' => 'en'],
+				mark: 'invalid_api_key',
+			);
+
+			$log = $connection->fetchAssociative('SELECT code, identity_id, api_key_id, identifier FROM request_log');
+			self::assertEquals(['code' => 400, 'identity_id' => null, 'api_key_id' => null, 'identifier' => 'invalid_api_key'], $log);
+
+			$body = $connection->fetchAssociative('SELECT headers, params, post_data, raw_data_json, raw_data_text, response_json, response_text FROM request_log_body');
+			self::assertSame(['user-agent' => 'curl/8.0'], json_decode($body['headers'], true), 'X-Api-Key is dropped');
+			self::assertSame('{"lang":"en"}', $body['params']);
+			self::assertNull($body['post_data']);
+			self::assertNull($body['raw_data_json']);
+			self::assertNull($body['raw_data_text']);
+			self::assertNull($body['response_json']);
+			self::assertNull($body['response_text']);
+			self::assertStringNotContainsString('s3cr3t', implode('', array_filter($log + $body)));
+		} finally {
+			$_POST = $post;
+		}
+	}
+
+	public function testAnonymous401IsLoggedAsFailedAuthentication(): void
+	{
+		// e.g. a failed Basic auth - the project does not have to mark it
+		$connection = $this->logFailedAttempt(code: 401);
+
+		self::assertSame('authentication_failed', $connection->fetchOne('SELECT identifier FROM request_log'));
+	}
+
+	public function testOwnIdentifierOfA401IsKept(): void
+	{
+		RequestLogger::addValue('identifier', 'expired_session');
+
+		$connection = $this->logFailedAttempt(code: 401);
+
+		self::assertSame('expired_session', $connection->fetchOne('SELECT identifier FROM request_log'));
+	}
+
+	public function testOtherAnonymousRequestsAreStillNotLogged(): void
+	{
+		$connection = $this->logFailedAttempt(code: 200);
+
+		self::assertSame(0, (int) $connection->fetchOne('SELECT COUNT(*) FROM request_log'));
+	}
+
+	/**
+	 * Logs one anonymous request with logFailedAuthentication on, into a fresh SQLite database.
+	 *
+	 * @param array<string, string> $headers
+	 * @param array<string, string> $query
+	 */
+	private function logFailedAttempt(int $code, array $headers = [], array $query = [], ?string $mark = null): Connection
+	{
+		$file = tempnam(sys_get_temp_dir(), 'requestlog') . '.sqlite';
+		$this->tempFiles[] = $file;
+		$dbParams = ['driver' => 'pdo_sqlite', 'path' => $file];
+
+		$connection = DriverManager::getConnection($dbParams);
+		$connection->executeStatement('CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at, method, url, ip, code, response_time, identity_id, api_key_id, identifier)');
+		$connection->executeStatement('CREATE TABLE request_log_body (id INTEGER PRIMARY KEY AUTOINCREMENT, request_log_id, created_at, headers, params, post_data, raw_data_json, raw_data_text, response_json, response_text)');
+
+		$get = $_GET;
+		try {
+			$_GET = $query;
+			$response = new Response();
+			$response->setCode($code);
+			$presenter = new TestPresenter();
+			$presenter->injectPrimary(
+				new Request(
+					new UrlScript('https://example.com/v1/sessions'),
+					headers: $headers,
+					method: 'POST',
+					rawBodyCallback: fn() => '{"email":"user@example.com","code":"1234"}',
+				),
+				$response,
+			);
+
+			if ($mark !== null) {
+				RequestLogger::authenticationFailed($mark);
+			}
+			RequestLogger::$logResponse = true;
+			new RequestLogger($dbParams, new TestSecurityUser(isLoggedIn: false), new SensitiveDataSanitizer(), logFailedAuthentication: true)
+				->logRequest($presenter, new TextResponse('{"error":"Incorrect X-API-Key."}'));
+		} finally {
+			$_GET = $get;
+		}
+
+		self::assertFileDoesNotExist($this->logDir . '/critical.log');
+
+		return $connection;
+	}
+
 	private static function createLogTables(string $file, int $deadlocks): DeadlockingConnection
 	{
 		/** @var DeadlockingConnection $connection */
@@ -307,6 +426,7 @@ final class RequestLoggerTest extends TestCase
 	private static function resetRequestLogger(): void
 	{
 		new ReflectionProperty(RequestLogger::class, 'extraLogData')->setValue(null, []);
+		new ReflectionProperty(RequestLogger::class, 'authenticationFailed')->setValue(null, false);
 		RequestLogger::$apiKeyId = null;
 		RequestLogger::$logResponse = false;
 	}
