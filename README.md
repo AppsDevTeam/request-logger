@@ -16,7 +16,8 @@ URL, status code, IP, response time) is kept for a long time, while the bulky bo
 (headers, parameters, payload, response) is purged sooner.
 
 - Sensitive data (passwords, tokens, card numbers) is stripped by
-  [adt/log-sanitizer](https://github.com/AppsDevTeam/log-sanitizer) before anything is written.
+  [adt/log-sanitizer](https://github.com/AppsDevTeam/log-sanitizer) before anything is written;
+  personal data (e-mail, phone, IBAN, account number) is shortened on request.
   The response is our own output, so it is masked without the card number alert
   (`withoutCardNumberAlert()`) - the alert is meant for data that someone else sent.
 - The header and the body are written in **a single transaction** — a concurrent
@@ -136,6 +137,28 @@ services:
 	# or the whole lists
 	- ADT\RequestLogger\RequestLogger(%database%, sensitiveHeaders: ['auth', 'x-device-pin'], sensitiveQueryParameters: ['key'])
 ```
+
+### Personal data
+
+The sanitizer masks secrets (passwords, tokens, card numbers) by default, but e-mails, phone
+numbers, IBANs and account numbers stay readable - in the query string, the payload and the
+response - for the whole retention. Switch on their shortening for the request log:
+
+```neon
+services:
+	- ADT\RequestLogger\RequestLogger(%database%, maskPersonalData: true)
+```
+
+The values are shortened, not dropped, so the log stays usable for diagnostics:
+`***@example.com`, `+*********456`, `CZ** **** **** **** **** 5399`, `******5399/0800`.
+They are found by key (`email`, `phone_number`, `iban`, `bank_account`...) and by content
+(e-mail, IBAN with a valid checksum, phone with an international prefix) - see
+[adt/log-sanitizer](https://github.com/AppsDevTeam/log-sanitizer) for the details and for adding
+keys of your own (`addPersonalDataKeys()` on the sanitizer service).
+
+The option applies to the request log only; other users of the shared sanitizer service are not
+affected. Requests can no longer be looked up by a full e-mail or phone number in the body -
+look them up by `identity_id`, or by the domain or the last digits.
 
 ### Labelling a request
 
@@ -281,6 +304,13 @@ extensions:
 `adt/fancyadmin` registers the listener itself when the extension is missing. Without the
 listener, the entity has to declare the indexes itself, otherwise the next schema diff drops
 them.
+
+## Upgrading
+
+### to the version with `maskPersonalData`
+
+Requires `adt/log-sanitizer` `^1.4` (personal data masking). Nothing changes until the option is
+switched on.
 
 ## Tests
 
