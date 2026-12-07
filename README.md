@@ -53,7 +53,8 @@ protected function shutdown(Nette\Application\Response $response): void
 ```
 
 Only requests of a logged-in user, or requests carrying an API key
-(`RequestLogger::$apiKeyId`), are logged. Anonymous traffic is not.
+(`RequestLogger::$apiKeyId`), are logged. Anonymous traffic is not - except failed
+authentication attempts, when switched on (see below).
 
 ### Optional switches
 
@@ -63,6 +64,77 @@ RequestLogger::$logResponse = true;
 
 // the request came with an API key - log it even without a logged-in user
 RequestLogger::$apiKeyId = $apiKey->getId();
+```
+
+### Failed authentication
+
+An invalid API key or wrong credentials end the request before the project knows who is
+calling, so such a request is anonymous and not logged - attempts to guess a key or a password
+leave no trace. Switch it on:
+
+```neon
+services:
+	- ADT\RequestLogger\RequestLogger(%database%, logFailedAuthentication: true)
+```
+
+and mark the request where authentication fails:
+
+```php
+if (!$apiKey || !$this->isValid($apiKey)) {
+	RequestLogger::authenticationFailed('invalid_api_key');
+	$this->sendError('Incorrect X-API-Key.');
+}
+```
+
+An anonymous request answered with `401` (e.g. failed Basic auth) is logged even without the
+mark - also when the presenter rejects it with `$this->error('...', 401)` and the error presenter
+answers with a code of its own (an API error presenter turning every `BadRequestException` into
+`400`): the 401 is then read from the exception the error presenter was forwarded with. The
+request is logged in the error presenter's shutdown, so the error presenter has to be a
+`UI\Presenter` with the logger hooked in like the others. The identifier goes into the
+`identifier` column (`authentication_failed` when the project did not set any), so attempts can
+be counted by IP and time.
+
+What is stored for such a request:
+
+- the header (time, method, URL, status code, IP, identifier) and in the body only the request
+  headers and the query string
+- **not** the payload, post data or response - anyone can send any number of attempts, of any
+  size, and storing them would let an anonymous client fill the database
+- **never the credential** - the sanitizer drops `Authorization`, `X-Api-Key` and `Cookie`
+  entirely and the logger masks the value of every sensitive header and query parameter (see
+  below). To record which key or account was tried, store a non-secret identifier in a column
+  of your own (`RequestLogger::addValue('api_key_name', $name)`) - not the secret, and not its
+  plain hash either: a hash of a short secret or a password can be brute-forced.
+
+Off by default: it is the project's decision whether the volume of anonymous attempts belongs
+in its log (rate limiting is not the logger's job).
+
+### Sensitive headers and query parameters
+
+Projects authenticate with headers and parameters of their own names (`X-Auth`, `X-Signature`,
+`?key=`), which the sanitizer does not know. The logger stores them as `***` - for every logged
+request, not only the failed ones:
+
+- a **header** whose lowercased name contains any of `DEFAULT_SENSITIVE_HEADERS` (`auth`, `token`,
+  `signature`, `key`, `secret`, `password`)
+- a **query parameter** with a word of its name, or the whole name without separators, equal to any
+  of `DEFAULT_SENSITIVE_QUERY_PARAMETERS` (`key`, `apikey`, `token`, `signature`, `sig`, `secret`,
+  `password`, `auth`, `hmac`) - so `api_key`, `apiKey` and `access_token` too, but not `keyword`
+  or `author`
+
+Add your own, or replace the defaults:
+
+```neon
+services:
+	requestLogger:
+		factory: ADT\RequestLogger\RequestLogger(%database%)
+		setup:
+			- addSensitiveHeaders('x-device-pin')
+			- addSensitiveQueryParameters('pin')
+
+	# or the whole lists
+	- ADT\RequestLogger\RequestLogger(%database%, sensitiveHeaders: ['auth', 'x-device-pin'], sensitiveQueryParameters: ['key'])
 ```
 
 ### Labelling a request
