@@ -7,13 +7,18 @@ namespace ADT\RequestLogger\Tests;
 use ADT\LogSanitizer\SensitiveDataSanitizer;
 use ADT\RequestLogger\RequestLogger;
 use ADT\RequestLogger\Tests\Fixtures\DeadlockingConnection;
+use ADT\RequestLogger\Tests\Fixtures\ErrorPresenter;
 use ADT\RequestLogger\Tests\Fixtures\TestPresenter;
 use ADT\RequestLogger\Tests\Fixtures\TestSecurityUser;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Exception\DeadlockException;
+use Nette\Application\Application;
+use Nette\Application\PresenterFactory;
 use Nette\Application\Responses\TextResponse;
+use Nette\Application\Routers\SimpleRouter;
+use Nette\Application\UI\Presenter;
 use Nette\Http\Request;
 use Nette\Http\Response;
 use Nette\Http\UrlScript;
@@ -338,6 +343,100 @@ final class RequestLoggerTest extends TestCase
 		self::assertSame('authentication_failed', $connection->fetchOne('SELECT identifier FROM request_log'));
 	}
 
+	public function testProjectCredentialsInHeadersAndQueryAreNotStored(): void
+	{
+		// A project authenticates with headers and parameters of its own names; a failed attempt
+		// with an expired key of a legitimate user used to store the key in full.
+		$connection = $this->logFailedAttempt(
+			code: 401,
+			headers: [
+				'x-auth' => 'expired-key-1',
+				'x-signature' => 'expired-key-2',
+				'x-device-token' => 'expired-key-3',
+				'x-client-secret' => 'expired-key-4',
+				'user-agent' => 'curl/8.0',
+			],
+			query: [
+				'key' => 'expired-key-5',
+				'api_key' => 'expired-key-6',
+				'apiKey' => 'expired-key-7',
+				'access_token' => 'expired-key-8',
+				'signature' => 'expired-key-9',
+				'lang' => 'en',
+				'keyword' => 'shoes',
+				'author' => 'Jan',
+			],
+		);
+
+		$body = $connection->fetchAssociative('SELECT headers, params FROM request_log_body');
+		self::assertSame(
+			['x-auth' => '***', 'x-signature' => '***', 'x-device-token' => '***', 'x-client-secret' => '***', 'user-agent' => 'curl/8.0'],
+			json_decode($body['headers'], true),
+		);
+		self::assertSame(
+			['key' => '***', 'api_key' => '***', 'apiKey' => '***', 'access_token' => '***', 'signature' => '***', 'lang' => 'en', 'keyword' => 'shoes', 'author' => 'Jan'],
+			json_decode($body['params'], true),
+		);
+		self::assertStringNotContainsString('expired-key', implode('', $body));
+	}
+
+	public function testCredentialsOfAnAuthenticatedRequestAreNotStoredEither(): void
+	{
+		// a valid key is worth even more than an expired one
+		$connection = $this->logFailedAttempt(code: 200, headers: ['x-auth' => 'valid-key'], query: ['key' => 'valid-key'], isLoggedIn: true);
+
+		self::assertStringNotContainsString('valid-key', implode('', $connection->fetchAssociative('SELECT headers, params FROM request_log_body')));
+	}
+
+	public function testSensitiveHeadersAndQueryParametersAreConfigurable(): void
+	{
+		$connection = $this->logFailedAttempt(
+			code: 401,
+			headers: ['x-device' => 'device-secret', 'x-auth' => 'kept'],
+			query: ['pin' => '1234', 'key' => 'kept'],
+			loggerOptions: ['sensitiveHeaders' => ['X-Device'], 'sensitiveQueryParameters' => ['pin']],
+		);
+
+		$body = $connection->fetchAssociative('SELECT headers, params FROM request_log_body');
+		self::assertSame(['x-device' => '***', 'x-auth' => 'kept'], json_decode($body['headers'], true), 'the list replaces the defaults');
+		self::assertSame(['pin' => '***', 'key' => 'kept'], json_decode($body['params'], true));
+
+		$connection = $this->logFailedAttempt(
+			code: 401,
+			headers: ['x-device' => 'device-secret', 'x-auth' => 'expired-key'],
+			query: ['otp' => '123456', 'key' => 'expired-key'],
+			setup: fn(RequestLogger $logger) => $logger->addSensitiveHeaders('x-device')->addSensitiveQueryParameters('otp'),
+		);
+
+		$body = $connection->fetchAssociative('SELECT headers, params FROM request_log_body');
+		self::assertSame(['x-device' => '***', 'x-auth' => '***'], json_decode($body['headers'], true), 'added to the defaults');
+		self::assertSame(['otp' => '***', 'key' => '***'], json_decode($body['params'], true));
+	}
+
+	public function testAnonymous401FromErrorIsLoggedAsFailedAuthentication(): void
+	{
+		// $this->error('...', 401) throws BadRequestException: the presenter's shutdown does not
+		// run and the request is logged by the error presenter
+		$connection = $this->runApplicationWithFailedAuthentication(errorPresenterCode: null);
+
+		self::assertEquals(
+			['code' => 401, 'identifier' => 'authentication_failed'],
+			$connection->fetchAssociative('SELECT code, identifier FROM request_log'),
+		);
+	}
+
+	public function testAnonymous401FromErrorIsLoggedEvenWhenErrorPresenterChangesTheCode(): void
+	{
+		// an API error presenter answering every BadRequestException with 400 hides the 401
+		// from the response - the rejected authentication is still in the exception
+		$connection = $this->runApplicationWithFailedAuthentication(errorPresenterCode: 400);
+
+		self::assertEquals(
+			['code' => 400, 'identifier' => 'authentication_failed'],
+			$connection->fetchAssociative('SELECT code, identifier FROM request_log'),
+		);
+	}
+
 	public function testOwnIdentifierOfA401IsKept(): void
 	{
 		RequestLogger::addValue('identifier', 'expired_session');
@@ -360,15 +459,17 @@ final class RequestLoggerTest extends TestCase
 	 * @param array<string, string> $headers
 	 * @param array<string, string> $query
 	 */
-	private function logFailedAttempt(int $code, array $headers = [], array $query = [], ?string $mark = null): Connection
+	private function logFailedAttempt(
+		int $code,
+		array $headers = [],
+		array $query = [],
+		?string $mark = null,
+		array $loggerOptions = [],
+		?\Closure $setup = null,
+		bool $isLoggedIn = false,
+	): Connection
 	{
-		$file = tempnam(sys_get_temp_dir(), 'requestlog') . '.sqlite';
-		$this->tempFiles[] = $file;
-		$dbParams = ['driver' => 'pdo_sqlite', 'path' => $file];
-
-		$connection = DriverManager::getConnection($dbParams);
-		$connection->executeStatement('CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at, method, url, ip, code, response_time, identity_id, api_key_id, identifier)');
-		$connection->executeStatement('CREATE TABLE request_log_body (id INTEGER PRIMARY KEY AUTOINCREMENT, request_log_id, created_at, headers, params, post_data, raw_data_json, raw_data_text, response_json, response_text)');
+		$connection = $this->createFailedAttemptDatabase($dbParams);
 
 		$get = $_GET;
 		try {
@@ -390,13 +491,72 @@ final class RequestLoggerTest extends TestCase
 				RequestLogger::authenticationFailed($mark);
 			}
 			RequestLogger::$logResponse = true;
-			new RequestLogger($dbParams, new TestSecurityUser(isLoggedIn: false), new SensitiveDataSanitizer(), logFailedAuthentication: true)
-				->logRequest($presenter, new TextResponse('{"error":"Incorrect X-API-Key."}'));
+			$logger = new RequestLogger($dbParams, new TestSecurityUser(isLoggedIn: $isLoggedIn), new SensitiveDataSanitizer(), true, ...$loggerOptions);
+			if ($setup !== null) {
+				$setup($logger);
+			}
+			$logger->logRequest($presenter, new TextResponse('{"error":"Incorrect X-API-Key."}'));
 		} finally {
 			$_GET = $get;
 		}
 
 		self::assertFileDoesNotExist($this->logDir . '/critical.log');
+
+		return $connection;
+	}
+
+	/**
+	 * Runs a real Nette application whose presenter rejects the request with `$this->error('...', 401)`;
+	 * the logger is hooked to onShutdown of every presenter, as projects do it.
+	 */
+	private function runApplicationWithFailedAuthentication(?int $errorPresenterCode): Connection
+	{
+		$connection = $this->createFailedAttemptDatabase($dbParams);
+		$logger = new RequestLogger($dbParams, new TestSecurityUser(isLoggedIn: false), new SensitiveDataSanitizer(), logFailedAuthentication: true);
+
+		$httpRequest = new Request(new UrlScript('https://example.com/v1/sessions'), method: 'POST');
+		$httpResponse = new Response();
+		$router = new SimpleRouter('Unauthorized:default');
+		$presenterFactory = new PresenterFactory(function (string $class) use (&$presenterFactory, $httpRequest, $httpResponse, $router, $logger, $errorPresenterCode): Presenter {
+			$presenter = new $class();
+			$presenter->injectPrimary($httpRequest, $httpResponse, $presenterFactory, $router);
+			$presenter->onShutdown[] = $logger->logRequest(...);
+			if ($presenter instanceof ErrorPresenter) {
+				$presenter->code = $errorPresenterCode;
+			}
+
+			return $presenter;
+		});
+		$presenterFactory->setMapping(['*' => 'ADT\RequestLogger\Tests\Fixtures\*Presenter']);
+
+		$application = new Application($presenterFactory, $router, $httpRequest, $httpResponse);
+		$application->errorPresenter = 'Error';
+		$application->catchExceptions = true;
+
+		ob_start();
+		try {
+			$application->run();
+		} finally {
+			ob_end_clean();
+		}
+
+		self::assertFileDoesNotExist($this->logDir . '/critical.log');
+
+		return $connection;
+	}
+
+	/**
+	 * @param-out array<string, mixed> $dbParams
+	 */
+	private function createFailedAttemptDatabase(?array &$dbParams): Connection
+	{
+		$file = tempnam(sys_get_temp_dir(), 'requestlog') . '.sqlite';
+		$this->tempFiles[] = $file;
+		$dbParams = ['driver' => 'pdo_sqlite', 'path' => $file];
+
+		$connection = DriverManager::getConnection($dbParams);
+		$connection->executeStatement('CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at, method, url, ip, code, response_time, identity_id, api_key_id, identifier)');
+		$connection->executeStatement('CREATE TABLE request_log_body (id INTEGER PRIMARY KEY AUTOINCREMENT, request_log_id, created_at, headers, params, post_data, raw_data_json, raw_data_text, response_json, response_text)');
 
 		return $connection;
 	}

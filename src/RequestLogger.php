@@ -11,6 +11,7 @@ use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception;
 use Doctrine\DBAL\Exception\RetryableException;
+use Nette\Application\BadRequestException;
 use Nette\Application\Response;
 use Nette\Application\Responses\FileResponse;
 use Nette\Application\UI\Presenter;
@@ -37,6 +38,22 @@ final class RequestLogger
 	/** The `identifier` of a failed authentication the project did not label itself. */
 	public const string AUTHENTICATION_FAILED = 'authentication_failed';
 
+	/**
+	 * Request headers whose value is not stored: a header is sensitive when its lowercased name
+	 * CONTAINS any of these (`x-auth`, `x-auth-token`, `x-signature`, `x-api-key`...). Projects
+	 * authenticate with headers of their own names, and the sanitizer only drops a fixed few -
+	 * a failed attempt with an expired key of a legitimate user used to store the key in full.
+	 */
+	public const array DEFAULT_SENSITIVE_HEADERS = ['auth', 'token', 'signature', 'key', 'secret', 'password'];
+
+	/**
+	 * Query parameters whose value is not stored: a parameter is sensitive when a WORD of its
+	 * name (snake_case, camelCase, kebab-case) or the whole name without separators equals any
+	 * of these - `?key=`, `?api_key=`, `?apiKey=`, `?access_token=`, but not `?keyword=`
+	 * or `?author=`. Query names are arbitrary words, so a substring match would mask search terms.
+	 */
+	public const array DEFAULT_SENSITIVE_QUERY_PARAMETERS = ['key', 'apikey', 'token', 'signature', 'sig', 'secret', 'password', 'auth', 'hmac'];
+
 	public static bool $logResponse = false;
 	public static ?int $apiKeyId = null;
 
@@ -48,13 +65,33 @@ final class RequestLogger
 	/**
 	 * @param bool $logFailedAuthentication log also anonymous requests that failed to authenticate
 	 *        - marked by authenticationFailed() or answered with 401 - without their payload
+	 * @param list<string> $sensitiveHeaders see DEFAULT_SENSITIVE_HEADERS; replaces the defaults
+	 * @param list<string> $sensitiveQueryParameters see DEFAULT_SENSITIVE_QUERY_PARAMETERS; replaces the defaults
 	 */
 	public function __construct(
 		private readonly array $dbParams,
 		private readonly SecurityUser $securityUser,
 		private readonly SensitiveDataSanitizer $sanitizer,
 		private readonly bool $logFailedAuthentication = false,
+		private array $sensitiveHeaders = self::DEFAULT_SENSITIVE_HEADERS,
+		private array $sensitiveQueryParameters = self::DEFAULT_SENSITIVE_QUERY_PARAMETERS,
 	) {
+	}
+
+	/** Adds request headers (name fragments) whose value is not stored, to the defaults. */
+	public function addSensitiveHeaders(string ...$headers): static
+	{
+		array_push($this->sensitiveHeaders, ...$headers);
+
+		return $this;
+	}
+
+	/** Adds query parameter names whose value is not stored, to the defaults. */
+	public function addSensitiveQueryParameters(string ...$parameters): static
+	{
+		array_push($this->sensitiveQueryParameters, ...$parameters);
+
+		return $this;
 	}
 
 	/**
@@ -88,7 +125,7 @@ final class RequestLogger
 		$authenticated = self::$apiKeyId || $this->securityUser->isLoggedIn();
 		$failedAuthentication = !$authenticated
 			&& $this->logFailedAuthentication
-			&& (self::$authenticationFailed || $presenter->getHttpResponse()->getCode() === IResponse::S401_Unauthorized);
+			&& (self::$authenticationFailed || self::isUnauthorized($presenter));
 
 		if (!$authenticated && !$failedAuthentication) {
 			return;
@@ -111,7 +148,7 @@ final class RequestLogger
 		// Anyone can send a failed attempt, as many as they like and as large as the server
 		// accepts - storing its payload would let an anonymous client fill the database. Headers
 		// and query string are bounded by the web server, and the credential is not in them:
-		// the sanitizer drops Authorization, X-Api-Key and Cookie entirely.
+		// see DEFAULT_SENSITIVE_HEADERS and DEFAULT_SENSITIVE_QUERY_PARAMETERS.
 		$logPayload = !$failedAuthentication;
 		$extraLogData = $failedAuthentication
 			? self::$extraLogData + ['identifier' => self::AUTHENTICATION_FAILED]
@@ -159,7 +196,7 @@ final class RequestLogger
 
 		// sanitizeHeaders() drops access-bearing headers entirely (authorization,
 		// x-api-key, cookie...) and sanitizes the rest as values
-		$headers = $this->sanitizer->sanitizeHeaders($presenter->getHttpRequest()->getHeaders());
+		$headers = $this->sanitizer->sanitizeHeaders($this->maskSensitiveHeaders($presenter->getHttpRequest()->getHeaders()));
 
 		// The response is our own output, so it is masked but does not raise the alert: a card
 		// number could only get into it by coming in through some input first, and inputs are
@@ -194,7 +231,7 @@ final class RequestLogger
 			[
 				'created_at' => $createdAt,
 				'headers' => $headers ? Json::encode($headers) : null,
-				'params' => $_GET ? Json::encode($this->sanitizer->sanitize($_GET)) : null,
+				'params' => $_GET ? Json::encode($this->sanitizer->sanitize($this->maskSensitiveQueryParameters($_GET))) : null,
 				'post_data' => $_POST && $logPayload ? Json::encode($this->sanitizer->sanitize($_POST)) : null,
 				'raw_data_json' => $raw_data_json ? Json::encode($this->sanitizer->sanitize($raw_data_json)) : null,
 				'raw_data_text' => $raw_data_text === null ? null : $this->sanitizer->sanitize($raw_data_text),
@@ -259,6 +296,72 @@ final class RequestLogger
 
 			throw $e;
 		}
+	}
+
+	/**
+	 * `$this->error('...', 401)` ends the presenter with BadRequestException, so its shutdown never
+	 * runs and the request is logged by the error presenter it is forwarded to. That one may answer
+	 * with its own code - an API error presenter turns every BadRequestException into 400 - and the
+	 * rejected authentication is then only in the exception it got as a parameter.
+	 */
+	private static function isUnauthorized(Presenter $presenter): bool
+	{
+		if ($presenter->getHttpResponse()->getCode() === IResponse::S401_Unauthorized) {
+			return true;
+		}
+
+		$exception = $presenter->getParameter('exception');
+
+		return $exception instanceof BadRequestException && $exception->getHttpCode() === IResponse::S401_Unauthorized;
+	}
+
+	/**
+	 * @param array<string, mixed> $headers
+	 * @return array<string, mixed>
+	 */
+	private function maskSensitiveHeaders(array $headers): array
+	{
+		foreach (array_keys($headers) as $name) {
+			foreach ($this->sensitiveHeaders as $fragment) {
+				if ($fragment !== '' && str_contains(strtolower((string) $name), strtolower($fragment))) {
+					$headers[$name] = SensitiveDataSanitizer::MASK;
+					break;
+				}
+			}
+		}
+
+		return $headers;
+	}
+
+	/**
+	 * @param array<array-key, mixed> $query
+	 * @return array<array-key, mixed>
+	 */
+	private function maskSensitiveQueryParameters(array $query): array
+	{
+		$sensitive = array_map(self::normalizeName(...), $this->sensitiveQueryParameters);
+
+		foreach (array_keys($query) as $name) {
+			$words = self::words((string) $name);
+			if (array_intersect([...$words, implode('', $words)], $sensitive)) {
+				$query[$name] = SensitiveDataSanitizer::MASK;
+			}
+		}
+
+		return $query;
+	}
+
+	/** @return list<string> */
+	private static function words(string $name): array
+	{
+		$spaced = preg_replace('/(?<=[\p{Ll}\p{N}])(?=\p{Lu})/u', ' ', $name) ?? $name;
+
+		return preg_split('/[^\p{L}\p{N}]+/u', mb_strtolower($spaced), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+	}
+
+	private static function normalizeName(string $name): string
+	{
+		return implode('', self::words($name));
 	}
 
 	private static function isFormBody(?string $contentType): bool
