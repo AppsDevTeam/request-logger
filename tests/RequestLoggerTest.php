@@ -561,6 +561,72 @@ final class RequestLoggerTest extends TestCase
 		return $connection;
 	}
 
+	public function testPersonalDataIsShortenedWhenSwitchedOn(): void
+	{
+		// The request log used to keep e-mails, phone numbers, IBANs and account numbers readable
+		// for the whole retention - in the query, the payload and the response alike.
+		$rows = [];
+		foreach ([false, true] as $maskPersonalData) {
+			$rows[] = $this->logProfileRequest($maskPersonalData);
+		}
+
+		self::assertSame(
+			[
+				'{"email":"jan@example.com"}',
+				'{"phone_number":"+420777123456","note":"jan@example.com"}',
+				'{"data":{"email":"jan@example.com","bank_account":"2000145399/0800","iban":"CZ6508000000192000145399"}}',
+			],
+			$rows[0],
+			'off by default',
+		);
+		self::assertSame(
+			[
+				'{"email":"***@example.com"}',
+				'{"phone_number":"+*********456","note":"***@example.com"}',
+				'{"data":{"email":"***@example.com","bank_account":"******5399/0800","iban":"CZ******************5399"}}',
+			],
+			$rows[1],
+		);
+	}
+
+	/**
+	 * @return list<string> params, raw_data_json and response_json of the logged request
+	 */
+	private function logProfileRequest(bool $maskPersonalData): array
+	{
+		$file = tempnam(sys_get_temp_dir(), 'requestlog') . '.sqlite';
+		$dbParams = ['driver' => 'pdo_sqlite', 'path' => $file];
+		$get = $_GET;
+
+		try {
+			$connection = DriverManager::getConnection($dbParams);
+			$connection->executeStatement('CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at, method, url, ip, code, response_time, identity_id, api_key_id)');
+			$connection->executeStatement('CREATE TABLE request_log_body (id INTEGER PRIMARY KEY AUTOINCREMENT, request_log_id, created_at, headers, params, post_data, raw_data_json, raw_data_text, response_json, response_text)');
+
+			$_GET = ['email' => 'jan@example.com'];
+			$presenter = new TestPresenter();
+			$presenter->injectPrimary(
+				new Request(
+					new UrlScript('https://example.com/v1/identities/me'),
+					method: 'PATCH',
+					rawBodyCallback: fn() => '{"phone_number":"+420777123456","note":"jan@example.com"}',
+				),
+				new Response(),
+			);
+
+			RequestLogger::$logResponse = true;
+			new RequestLogger($dbParams, new TestSecurityUser(isLoggedIn: true), new SensitiveDataSanitizer(), maskPersonalData: $maskPersonalData)
+				->logRequest($presenter, new TextResponse('{"data":{"email":"jan@example.com","bank_account":"2000145399/0800","iban":"CZ6508000000192000145399"}}'));
+
+			self::assertFileDoesNotExist($this->logDir . '/critical.log');
+
+			return array_values($connection->fetchAssociative('SELECT params, raw_data_json, response_json FROM request_log_body'));
+		} finally {
+			$_GET = $get;
+			@unlink($file);
+		}
+	}
+
 	private static function createLogTables(string $file, int $deadlocks): DeadlockingConnection
 	{
 		/** @var DeadlockingConnection $connection */

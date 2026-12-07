@@ -65,6 +65,9 @@ final class RequestLogger
 	/**
 	 * @param bool $logFailedAuthentication log also anonymous requests that failed to authenticate
 	 *        - marked by authenticationFailed() or answered with 401 - without their payload
+	 * @param bool $maskPersonalData shorten e-mails, phone numbers, IBANs and account numbers
+	 *        in the request log (see adt/log-sanitizer), without switching the shared sanitizer
+	 *        for its other users
 	 * @param list<string> $sensitiveHeaders see DEFAULT_SENSITIVE_HEADERS; replaces the defaults
 	 * @param list<string> $sensitiveQueryParameters see DEFAULT_SENSITIVE_QUERY_PARAMETERS; replaces the defaults
 	 */
@@ -73,6 +76,7 @@ final class RequestLogger
 		private readonly SecurityUser $securityUser,
 		private readonly SensitiveDataSanitizer $sanitizer,
 		private readonly bool $logFailedAuthentication = false,
+		private readonly bool $maskPersonalData = false,
 		private array $sensitiveHeaders = self::DEFAULT_SENSITIVE_HEADERS,
 		private array $sensitiveQueryParameters = self::DEFAULT_SENSITIVE_QUERY_PARAMETERS,
 	) {
@@ -145,6 +149,9 @@ final class RequestLogger
 	 */
 	private function doLogRequest(Presenter $presenter, Response $response, bool $failedAuthentication): void
 	{
+		// a copy made only now takes over all secrets registered via hideValue() during the request
+		$sanitizer = $this->maskPersonalData ? $this->sanitizer->withPersonalDataMasking() : $this->sanitizer;
+
 		// Anyone can send a failed attempt, as many as they like and as large as the server
 		// accepts - storing its payload would let an anonymous client fill the database. Headers
 		// and query string are bounded by the web server, and the credential is not in them:
@@ -196,14 +203,14 @@ final class RequestLogger
 
 		// sanitizeHeaders() drops access-bearing headers entirely (authorization,
 		// x-api-key, cookie...) and sanitizes the rest as values
-		$headers = $this->sanitizer->sanitizeHeaders($this->maskSensitiveHeaders($presenter->getHttpRequest()->getHeaders()));
+		$headers = $sanitizer->sanitizeHeaders($this->maskSensitiveHeaders($presenter->getHttpRequest()->getHeaders()));
 
 		// The response is our own output, so it is masked but does not raise the alert: a card
 		// number could only get into it by coming in through some input first, and inputs are
 		// checked. Otherwise random digits with a valid Luhn (EANs, coordinates in an SVG) of
 		// our own data send a false alarm. Created only now, so it takes over all secrets
 		// registered via hideValue() during the request.
-		$responseSanitizer = $this->sanitizer->withoutCardNumberAlert();
+		$responseSanitizer = $sanitizer->withoutCardNumberAlert();
 
 		$connection = DriverManager::getConnection($this->dbParams);
 
@@ -231,10 +238,10 @@ final class RequestLogger
 			[
 				'created_at' => $createdAt,
 				'headers' => $headers ? Json::encode($headers) : null,
-				'params' => $_GET ? Json::encode($this->sanitizer->sanitize($this->maskSensitiveQueryParameters($_GET))) : null,
-				'post_data' => $_POST && $logPayload ? Json::encode($this->sanitizer->sanitize($_POST)) : null,
-				'raw_data_json' => $raw_data_json ? Json::encode($this->sanitizer->sanitize($raw_data_json)) : null,
-				'raw_data_text' => $raw_data_text === null ? null : $this->sanitizer->sanitize($raw_data_text),
+				'params' => $_GET ? Json::encode($sanitizer->sanitize($this->maskSensitiveQueryParameters($_GET))) : null,
+				'post_data' => $_POST && $logPayload ? Json::encode($sanitizer->sanitize($_POST)) : null,
+				'raw_data_json' => $raw_data_json ? Json::encode($sanitizer->sanitize($raw_data_json)) : null,
+				'raw_data_text' => $raw_data_text === null ? null : $sanitizer->sanitize($raw_data_text),
 				'response_json' => $response_json ? Json::encode($responseSanitizer->sanitize($response_json)) : null,
 				'response_text' => $response_text === null ? null : $responseSanitizer->sanitize($response_text),
 			],
